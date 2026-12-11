@@ -1,4 +1,4 @@
-"""Read Win32 mouse records before PDCurses drops button-motion events."""
+"""Read Win32 mouse records before PDCurses can consume wheel and motion events."""
 import ctypes
 from ctypes import wintypes
 
@@ -16,6 +16,11 @@ class InputRecord(ctypes.Structure):
     _fields_ = [("kind", wintypes.WORD), ("mouse", MouseRecord)]
 
 
+ENABLE_MOUSE_INPUT = 0x0010
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080
+
+
 class WindowsMouse:
     def __init__(self):
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -25,6 +30,13 @@ class WindowsMouse:
         kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
         mode = wintypes.DWORD()
         if not kernel.GetConsoleMode(self.handle, ctypes.byref(mode)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.original_mode = mode.value
+        self.set_mode = kernel.SetConsoleMode
+        self.set_mode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.set_mode.restype = wintypes.BOOL
+        mouse_mode = (mode.value | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+        if not self.set_mode(self.handle, mouse_mode):
             raise ctypes.WinError(ctypes.get_last_error())
         self.peek = kernel.PeekConsoleInputW
         self.read = kernel.ReadConsoleInputW
@@ -40,6 +52,9 @@ class WindowsMouse:
         self.record = InputRecord()
         self.count = wintypes.DWORD()
         self.down = False
+
+    def close(self):
+        self.set_mode(self.handle, self.original_mode | ENABLE_EXTENDED_FLAGS)
 
     def poll(self):
         record = ctypes.byref(self.record)

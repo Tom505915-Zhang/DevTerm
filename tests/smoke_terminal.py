@@ -64,7 +64,7 @@ def main():
             app.send("\x1b[200~int k[] = {\n  42,\n};\x1b[201~")
             app.sendcontrol("s")
             app.expect_exact("Saved")
-            assert source.read_text() == "if(x){\n    wchar_t value;\n    // { pairs?\n    int k[] = {\n  42,\n};\n}"
+            assert source.read_text() == "if(x){\n    wchar_t value;\n    // { pairs?\n    int k[] = {\n      42,\n    };\n}"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
     with tempfile.TemporaryDirectory() as directory:
@@ -330,7 +330,36 @@ def main():
             app.send("X")
             app.sendcontrol("s")
             app.expect_exact("Saved")
-            assert source.read_text().splitlines()[3] == "Xline 03"
+            assert source.read_text().splitlines()[1] == "Xline 01"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "undo.cpp"
+        source.write_text("int f() {\n    \n}\n", encoding="utf-8")
+        undo_env = dict(env, XDG_CONFIG_HOME=str(root / "preferences"))
+        with pexpect.spawn(command[0], [*command[1:], str(source)], env=undo_env,
+                           encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Opened")
+            app.send("\x1bOB\x1b[F")
+            app.send("\x1b[200~  if (true) {\r\n    return 1;\r\n  }\x1b[201~")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "int f() {\n    if (true) {\n      return 1;\n    }\n}\n", repr(source.read_text())
+            app.sendcontrol("z")
+            app.expect_exact("Undone")
+            app.sendcontrol("q")
+            app.expect_exact("Unsaved changes")
+            app.sendline("n")
+            app.expect(pexpect.EOF)
+        with pexpect.spawn(command[0], [*command[1:], str(source)], env=undo_env,
+                           encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Opened")
+            app.sendcontrol("z")
+            app.expect_exact("Undone")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "int f() {\n    \n}\n"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")

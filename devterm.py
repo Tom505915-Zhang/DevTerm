@@ -26,6 +26,7 @@ from completion import EMPTY_INDEX, SymbolIndex, candidates, imported_symbols
 from highlight import lex
 from file_dialogs import desktop_dialog
 from preferences import OPTIONS, load_preferences, save_preferences
+from undo_history import LIMIT as UNDO_LIMIT, fingerprint, load_history, save_history
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
@@ -51,9 +52,9 @@ CSI_KEYS = {
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
 COMMAND_KEYS = {
-    "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6,
+    "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6, "z": "\x1a",
 }
-BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision", "browsing", "bracket_rows", "bracket_pairs")
+BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision", "browsing", "bracket_rows", "bracket_pairs", "undo_edits", "saved_fingerprint")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -149,6 +150,8 @@ class Editor:
                 weight = curses.A_BOLD if style in {"type", "function", "macro", "namespace"} else 0
                 self.styles[style] = curses.color_pair(number) | weight
         curses.raw()
+        if os.name != "nt":
+            curses.nonl()
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(35)
         self.screen.keypad(True)
@@ -186,6 +189,8 @@ class Editor:
         self.selected = 0
         self.prefix_length = 0
         self.dirty = False
+        self.undo_edits = load_history(path, lines) if isinstance(key, Path) and path.exists() else []
+        self.saved_fingerprint = fingerprint(lines)
         self.message = "New file"
 
     def native_file_dialog(self, *, save=False):
@@ -361,8 +366,13 @@ class Editor:
             }
             self.buffer_key = self.path = target
         self.dirty = False
-        self.remember_buffer()
+        self.saved_fingerprint = fingerprint(self.lines)
         self.message = "Saved"
+        try:
+            save_history(self.path, self.lines, self.undo_edits)
+        except OSError:
+            self.message = "Saved, but could not store undo history"
+        self.remember_buffer()
         if self.path.suffix in HEADERS:
             imported_symbols.cache_clear()
             for state in self.buffers.values():
@@ -377,6 +387,9 @@ class Editor:
     def mouse_mode(self, enabled):
         active = enabled and self.preferences["mouse"]
         self.mouse_down = False
+        if self.windows_mouse is not None:
+            self.windows_mouse.close()
+            self.windows_mouse = None
         mask = curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED
         mask |= getattr(curses, "REPORT_MOUSE_POSITION", 0)
         for number in range(4, 8):
@@ -664,9 +677,9 @@ class Editor:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings  ⌘N New"
+            hints = " ⌘Z Undo  ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings  ⌘N New"
         else:
-            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
+            hints = " ^Z Undo  ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + self.sticky_count + 1, gutter + cursor - self.left
         visible = self.sticky_count + 1 <= y <= body and gutter <= x < span
@@ -974,15 +987,89 @@ class Editor:
                 if characters[-len(PASTE_END):] == list(PASTE_END):
                     return "".join(characters[:-len(PASTE_END)])
 
+    def record_edit(self, action, *args, extend=0):
+        selection = self.selection()
+        if selection:
+            first, last = selection[0][0], selection[1][0]
+        else:
+            first = max(0, self.row + min(0, extend))
+            last = min(len(self.lines) - 1, self.row + max(0, extend))
+        before = self.lines[first:last + 1]
+        cursor = (self.row, self.col)
+        previous_length = len(self.lines)
+        action(*args)
+        count = len(before) + len(self.lines) - previous_length
+        if before != self.lines[first:first + count]:
+            self.undo_edits.append((first, count, before, cursor))
+            if len(self.undo_edits) > UNDO_LIMIT:
+                del self.undo_edits[0]
+
+    def undo(self):
+        if not self.undo_edits:
+            self.message = "Nothing to undo"
+            return
+        first, count, before, cursor = self.undo_edits.pop()
+        if first + count > len(self.lines):
+            self.undo_edits.clear()
+            self.message = "Undo history is unavailable"
+            return
+        self.lines[first:first + count] = before
+        self.row, self.col = cursor
+        self.anchor = None
+        self.browsing = False
+        self.invalidate_syntax(first)
+        self.dirty = fingerprint(self.lines) != self.saved_fingerprint
+        self.message = "Undone"
+
+    def prepare_paste(self, source):
+        parts = source.split("\n")
+        prefix = self.lines[self.row][:self.col]
+        if (len(parts) == 1 or self.path.suffix not in CODE_FILES or
+                not self.preferences["indent"] or not prefix or prefix.strip(" \t") or
+                (self.row and self.lines[self.row - 1].rstrip().endswith("\\")) or
+                not self.code_context(self.lines[self.row], self.col)):
+            return parts
+        state = None
+        for part in parts:
+            _, state = lex(part, state)
+            if state or part.rstrip().endswith("\\"):
+                return parts  # Whitespace can be part of a multiline literal or macro.
+        indents = [part[:len(part) - len(part.lstrip(" \t"))] for part in parts]
+        widths = [visual_column(indent) for indent in indents]
+        baseline = min((width for part, width in zip(parts, widths) if part.strip(" \t")), default=0)
+        return [
+            (prefix if index else "") + " " * (width - baseline) + part[len(indent):]
+            if part.strip(" \t") else part
+            for index, (part, indent, width) in enumerate(zip(parts, indents, widths))
+        ]
+
+    def paste_clipboard(self):
+        if os.name == "nt":
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command",
+                       "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                       "[Console]::Write((Get-Clipboard -Raw))"]
+        elif sys.platform == "darwin":
+            command = ["/usr/bin/pbpaste"]
+        else:
+            self.message = "Use your terminal's paste shortcut"
+            return
+        try:
+            pasted = subprocess.check_output(command, timeout=5).decode("utf-8")
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            self.message = f"Paste failed: {error}"
+            return
+        self.record_edit(self.insert_paste, pasted)
+
     def insert_paste(self, text):
         source = text.replace("\r\n", "\n").replace("\r", "\n")
         source = "".join(char for char in source if char.isprintable() or char in "\t\n")
         if not source:
             return
         self.delete_selection()
-        parts = source.split("\n")
+        self.browsing = False
+        parts = self.prepare_paste(source)
         inserted_rows = len(parts) - 1
-        column = len(parts[-1]) if inserted_rows else self.col + len(source)
+        column = len(parts[-1]) if inserted_rows else self.col + len(parts[0])
         line = self.lines[self.row]
         parts[0] = line[:self.col] + parts[0]
         parts[-1] += line[self.col:]
@@ -994,6 +1081,7 @@ class Editor:
         self.message = ""
 
     def code_context(self, line, column):
+        self.ensure_syntax(self.row - 1)
         previous_state = self.syntax[self.row - 1][1] if self.row else None
         spans, state = lex(line, previous_state)
         if state and column == len(line):
@@ -1126,6 +1214,7 @@ class Editor:
                 try:
                     event = self.windows_mouse.poll()
                 except OSError:
+                    self.windows_mouse.close()
                     self.windows_mouse = None
                     break
                 if event is not None:
@@ -1309,13 +1398,13 @@ class Editor:
                     self.selected = (self.selected + step) % len(self.matches)
                     continue
                 if key in ("\t", "\r", "\n", curses.KEY_ENTER):
-                    self.accept_completion()
+                    self.record_edit(self.accept_completion)
                     continue
                 self.matches = []
             if key == ("paste",):
                 self.browsing = False
                 pasted = self.read_paste()
-                self.insert_paste(pasted)
+                self.record_edit(self.insert_paste, pasted)
             elif key == curses.KEY_MOUSE:
                 for event in self.mouse_events():
                     self.mouse_event(*event)
@@ -1336,6 +1425,10 @@ class Editor:
                 self.new_file()
             elif key == "\x13":
                 self.save()
+            elif key == "\x1a":
+                self.undo()
+            elif key in ("\x16", curses.KEY_F7):
+                self.paste_clipboard()
             elif key == "\x03":
                 self.copy_text()
             elif key == "\x01":
@@ -1367,7 +1460,10 @@ class Editor:
             elif key == "\x1b":
                 self.anchor = None
             else:
-                self.edit(key)
+                extend = -1 if key in (curses.KEY_BACKSPACE, "\x7f", "\b") and not self.col else 0
+                if key == curses.KEY_DC:
+                    extend = 1
+                self.record_edit(self.edit, key, extend=extend)
                 if (self.preferences["completion"] and isinstance(key, str)
                         and (key.isalnum() or key in "_#<\"/")):
                     self.complete_identifier()
