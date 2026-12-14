@@ -362,6 +362,44 @@ def main():
             assert source.read_text() == "int f() {\n    \n}\n"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "guide.md"
+        source.write_text("# Preview heading\n\n**Bold content**\n", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)], env=env,
+                           encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Opened")
+            app.send("\x1b[21~")  # F10
+            app.sendline("reading")
+            app.expect_exact("Esc Editor")
+            app.send("\x1b")
+            app.expect_exact("F6 Settings")
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
+        with pexpect.spawn(command[0], [*command[1:], "reading", str(source)], env=env,
+                           encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Preview heading")
+            app.expect_exact("Bold content")
+            app.send("\x1b")
+            app.expect_exact("F6 Settings")
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "selection.txt"
+        source.write_text("alpha beta\n" + "\n".join(f"line {n:02d}" for n in range(40)), encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)], env=env,
+                           encoding="utf-8", timeout=10, dimensions=(24, 80)) as app:
+            app.expect_exact("Opened")
+            click = "\x1b[<0;7;2M\x1b[<0;7;2m"
+            app.send(click * 2)
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;YWxwaGE=\x07")
+            app.send("\x1b[<0;80;20M\x1b[<0;80;20m")
+            app.send("\x1b[<0;5;2M\x1b[<0;5;2mX")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text().splitlines()[20] == "Xline 19"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 

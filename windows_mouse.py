@@ -80,7 +80,8 @@ class WindowsMouse:
             was_down = self.down
             self.down = pressed
             if pressed:
-                return "mouse", "drag" if was_down else "press", event.x, event.y
+                action = "double" if event.flags == 2 else "drag" if was_down else "press"
+                return "mouse", action, event.x, event.y, bool(event.modifiers & 16)
             if was_down:
                 return "mouse", "release", event.x, event.y
         return ("ignored-key",)
