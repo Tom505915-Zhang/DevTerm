@@ -868,15 +868,62 @@ class Editor:
             prompt = self.agent_input.strip()
             if prompt and self.agent.process is None:
                 root = self.path.parent if self.path.parent.is_dir() else Path.cwd()
-                self.agent.start(root, prompt)
                 self.agent_input = ""
                 self.agent_scroll = 0
+                if prompt.startswith("/"):
+                    self.agent_command(root, prompt)
+                else:
+                    self.agent.start(root, prompt)
         elif key == ("paste",):
             self.agent_input += " ".join(self.read_paste().splitlines())
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             self.agent_input = self.agent_input[:-1]
         elif isinstance(key, str) and key.isprintable():
             self.agent_input += key
+
+    def agent_command(self, root, command):
+        name, _, value = command.partition(" ")
+        if name == "/provider":
+            providers = "codex", "openai", "deepseek", "custom"
+            if not value:
+                label = "Provider (codex/openai/deepseek/custom): "
+                value = self.prompt(label, initial=self.agent.provider or "")
+                if value is None:
+                    return
+            provider = value.strip().lower()
+            if provider not in providers:
+                self.agent.messages.append("Choose codex, openai, deepseek or custom.")
+                return
+            self.agent.provider = provider
+            self.agent.messages.append(f"Provider for this editor session: {provider}")
+            return
+        executable = binary_path()
+        if executable is None:
+            self.agent.messages.append("Codex.cpp is unavailable.")
+            return
+        args = self.agent.arguments(executable, root, "-i", "--ui", "tui")
+        curses.def_prog_mode()
+        self.mouse_mode(False)
+        self.keyboard_mode(False)
+        self.paste_mode(False)
+        curses.endwin()
+        try:
+            print("Codex.cpp interactive mode. Exit Codex.cpp to return to DevTerm.", flush=True)
+            if name != "/tui":
+                print("Enter the slash command again in Codex.cpp.", flush=True)
+            status = subprocess.run(args, cwd=root, env=agent_environment(interactive=True)).returncode
+            if status:
+                self.agent.messages.append(f"Codex.cpp exited with status {status}.")
+        except KeyboardInterrupt:
+            pass
+        except OSError as error:
+            self.agent.messages.append(f"Could not start Codex.cpp: {error}")
+        finally:
+            curses.reset_prog_mode()
+            self.screen.clearok(True)
+            self.mouse_mode(True)
+            self.paste_mode(True)
+            self.keyboard_mode(True)
 
     def draw_palette(self, height, span):
         """Paint the command palette: one input row, then the matching commands."""

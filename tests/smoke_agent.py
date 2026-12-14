@@ -17,7 +17,13 @@ import json
 import sys
 import time
 
-assert "--" in sys.argv and "--session-dir" in sys.argv and "--root" in sys.argv
+assert "--session-dir" in sys.argv and "--root" in sys.argv
+assert sys.argv[sys.argv.index("--provider") + 1] == "deepseek"
+if "-i" in sys.argv:
+    assert "--json" not in sys.argv
+    print("Native Codex.cpp fixture", flush=True)
+    sys.exit()
+assert "--" in sys.argv
 if sys.argv[-1] == "second":
     assert sys.argv[sys.argv.index("--resume") + 1] == "session-demo"
 for kind, text in [("model.delta", "First piece"), ("model.output", "Result complete")]:
@@ -34,11 +40,18 @@ for kind, text in [("model.delta", "First piece"), ("model.output", "Result comp
             app.expect_exact("Opened")
             app.send("\x1b[23~")
             app.expect_exact("Codex.cpp (ready)")
+            app.sendline("/provider")
+            app.expect_exact("Provider (codex/openai/deepseek/custom):")
+            app.sendline("deepseek")
+            app.expect_exact("deepseek")
             for prompt in ("first", "second"):
                 app.sendline(prompt)
                 app.expect_exact("First piece")
                 app.expect_exact("Result complete")
                 app.expect_exact("ready)")
+            app.sendline("/help")
+            app.expect_exact("Native Codex.cpp fixture")
+            app.expect_exact("Codex.cpp (ready)")
             app.send("\x1b")
             app.expect(pexpect.TIMEOUT, timeout=.3)
             app.send("X")

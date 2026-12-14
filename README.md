@@ -83,6 +83,8 @@ DevTerm 启动时会检测终端的扩展键盘协议，在支持的终端中自
 
 按 F11 或在命令面板输入 `chat` 打开 Codex.cpp 侧栏。Enter 发送消息，Esc 将焦点还给编辑区，Ctrl+C 停止当前请求。命令执行以当前文件所在目录为工作目录，使用 Codex.cpp 的工作区权限和审批设置。侧栏不接受需要交互授权的操作。对话可在当前 DevTerm 进程内继续，日志写入 DevTerm 用户配置目录。智能体修改了磁盘文件后，可从命令面板执行 `reload`。如果文件在磁盘上有改动，保存会提示另存，避免覆盖它。
 
+在侧栏输入 `/provider` 可为当前 DevTerm 会话选择服务商，也可以直接输入 `/provider deepseek`。用 `/tui` 打开原版 Codex.cpp 界面。在侧栏输入其他斜杠命令也会打开该界面，进入后重新输入命令。退出原版界面即可返回编辑器。
+
 跨平台单文件包内置 Codex.cpp v2026.11.21.2，构建时验证对应平台的 SHA-256。调用模型仍需按 Codex.cpp 的方式配置模型服务和凭据。[Codex.cpp 使用说明](https://github.com/turtlelnc/Codex.cpp/tree/v2026.11.21.2)
 
 ## 语法高亮

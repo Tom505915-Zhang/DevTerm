@@ -22,8 +22,10 @@ def binary_path(*, bundled_only=False):
     return None if bundled_only else shutil.which(name)
 
 
-def agent_environment():
-    environment = dict(os.environ, NO_COLOR="1", TERM="dumb")
+def agent_environment(*, interactive=False):
+    environment = dict(os.environ)
+    if not interactive:
+        environment.update(NO_COLOR="1", TERM="dumb")
     if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
         original = environment.pop("LD_LIBRARY_PATH_ORIG", None)
         if original is None:
@@ -36,6 +38,7 @@ def agent_environment():
 class AgentPanel:
     def __init__(self):
         self.sessions = {}
+        self.provider = None
         self.messages = deque(maxlen=100)
         self.events = Queue()
         self.process = None
@@ -49,11 +52,8 @@ class AgentPanel:
         if not executable:
             self.messages.append("Codex.cpp is unavailable. Install it or use a bundled build.")
             return
+        args = self.arguments(executable, root, "--json")
         journal = preferences_path().parent / "agent"
-        args = [executable, "--json", "--root", str(root), "--session-dir", str(journal),
-                "--sandbox", "workspace-write", "--approval", "on-request"]
-        if session := self.sessions.get(root):
-            args.extend(["--resume", session])
         try:
             journal.mkdir(parents=True, exist_ok=True)
             self.process = subprocess.Popen(
@@ -66,6 +66,16 @@ class AgentPanel:
             self.messages.append(f"Could not start Codex.cpp: {error}")
             return
         Thread(target=self.read, args=(self.process, root), daemon=True).start()
+
+    def arguments(self, executable, root, *mode):
+        journal = preferences_path().parent / "agent"
+        args = [executable, *mode, "--root", str(root), "--session-dir", str(journal),
+                "--sandbox", "workspace-write", "--approval", "on-request"]
+        if self.provider:
+            args.extend(["--provider", self.provider])
+        if session := self.sessions.get(root):
+            args.extend(["--resume", session])
+        return args
 
     def read(self, process, root):
         try:
