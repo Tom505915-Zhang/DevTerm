@@ -14,7 +14,6 @@ import stat
 import sys
 import subprocess
 import tempfile
-import textwrap
 from threading import Thread
 import time
 import unicodedata
@@ -23,7 +22,6 @@ from devterm_build import (
     BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
     save_file_build_options,
 )
-from agent_panel import AgentPanel, agent_environment, binary_path
 from clipboard import linux_clipboard_commands
 import commands as palette_commands
 import scrollbar
@@ -125,12 +123,6 @@ class Editor:
     def __init__(self, screen, path):
         self.screen = screen
         self.palette = None
-        self.agent = AgentPanel()
-        self.agent_open = False
-        self.agent_focus = False
-        self.agent_input = ""
-        self.agent_scroll = 0
-        self.agent_render = None
         self.reading = None
         self.exit_requested = False
         self.index_job = None
@@ -468,7 +460,6 @@ class Editor:
 
     def scroll(self, direction):
         height, columns = self.screen.getmaxyx()
-        columns = self.editor_columns(columns)
         body = max(1, height - 3 - ("left" in self.scrollbars))
         if direction in ("up", "down"):
             step = -1 if direction == "up" else 1
@@ -484,22 +475,10 @@ class Editor:
         return max(0, len(self.lines) - body + body // 2)
 
     def mouse_event(self, action, x, y, shift=False):
-        height, columns = self.screen.getmaxyx()
-        editor_columns = self.editor_columns(columns)
-        if editor_columns < columns and x >= editor_columns:
-            if action in ("press", "click"):
-                self.agent_focus = True
-                self.mouse_down = False
-                self.rail_drag = None
-            elif action in ("up", "down"):
-                self.agent_scroll = max(0, self.agent_scroll + (1 if action == "up" else -1))
-            return
-        if action in ("press", "click"):
-            self.agent_focus = False
         if action in WHEEL:
             self.scroll(action)
             return
-        columns = editor_columns
+        height, columns = self.screen.getmaxyx()
         if columns < 16 or height < 5:
             return
         gutter = self.gutter_width()
@@ -722,8 +701,6 @@ class Editor:
                 return
             self.draw_reading(height, columns)
             return
-        editor_columns = self.editor_columns(columns)
-        span = editor_columns - 1
         body = height - 3
         gutter = self.gutter_width()
         room = span - gutter
@@ -808,122 +785,10 @@ class Editor:
         if visible:
             self.draw_matches(y, x, body, span)
             screen.move(y, x)
-        if editor_columns < columns:
-            self.draw_agent(height, editor_columns, columns - editor_columns - 1)
         self.draw_palette(height, span)
         if self.palette is not None:
             screen.move(1, min(span - 2, 3 + width(self.palette["query"])))
         screen.refresh()
-
-    def editor_columns(self, columns):
-        return columns - min(46, columns // 3) if self.agent_open and columns >= 70 else columns
-
-    def toggle_agent(self):
-        if self.agent_open and not self.agent_focus:
-            self.agent_focus = True
-            return
-        if not self.agent_open and self.screen.getmaxyx()[1] < 70:
-            self.message = "Widen the terminal to 70 columns for the Codex.cpp sidebar"
-            return
-        self.agent_open = not self.agent_open
-        self.agent_focus = self.agent_open
-
-    def draw_agent(self, height, left, size):
-        label = " Codex.cpp " + ("(working)" if self.agent.process is not None else "(ready)")
-        self.screen.addstr(0, left, fit(label, 0, size), curses.A_REVERSE)
-        messages = (*self.agent.messages, self.agent.partial)
-        if self.agent_render is None or self.agent_render[:2] != (size, messages):
-            rows = [row for message in messages if message for line in message.splitlines()
-                    for row in (textwrap.wrap(line, max(8, size - 2),
-                                              replace_whitespace=False, drop_whitespace=False) or [""])]
-            self.agent_render = (size, messages, rows)
-        rows = self.agent_render[2]
-        capacity = height - 3
-        self.agent_scroll = min(self.agent_scroll, max(0, len(rows) - capacity))
-        end = len(rows) - self.agent_scroll
-        for y, row in enumerate(rows[max(0, end - capacity):end], 1):
-            self.screen.addstr(y, left + 1, fit(row, 0, size - 1))
-        prompt = "> " + self.agent_input
-        visible = fit(prompt, max(0, visual_column(prompt) - size + 1), size)
-        self.screen.addstr(height - 2, left, visible, curses.A_REVERSE if self.agent_focus else curses.A_DIM)
-        self.screen.addstr(height - 1, left, fit(" Esc Editor  F11 Close", 0, size))
-        if self.agent_focus:
-            if not self.cursor_visible:
-                try:
-                    curses.curs_set(1)
-                except curses.error:
-                    pass
-                self.cursor_visible = True
-            self.screen.move(height - 2, left + min(size - 1, visual_column(visible)))
-
-    def agent_key(self, key):
-        if key == "\x1b":
-            self.agent_focus = False
-        elif key == "\x03":
-            self.agent.cancel()
-        elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
-            delta = {curses.KEY_UP: 1, curses.KEY_DOWN: -1, curses.KEY_PPAGE: 10, curses.KEY_NPAGE: -10}[key]
-            self.agent_scroll = max(0, self.agent_scroll + delta)
-        elif key in ("\n", "\r", curses.KEY_ENTER):
-            prompt = self.agent_input.strip()
-            if prompt and self.agent.process is None:
-                root = self.path.parent if self.path.parent.is_dir() else Path.cwd()
-                self.agent_input = ""
-                self.agent_scroll = 0
-                if prompt.startswith("/"):
-                    self.agent_command(root, prompt)
-                else:
-                    self.agent.start(root, prompt)
-        elif key == ("paste",):
-            self.agent_input += " ".join(self.read_paste().splitlines())
-        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-            self.agent_input = self.agent_input[:-1]
-        elif isinstance(key, str) and key.isprintable():
-            self.agent_input += key
-
-    def agent_command(self, root, command):
-        name, _, value = command.partition(" ")
-        if name == "/provider":
-            providers = "codex", "openai", "deepseek", "custom"
-            if not value:
-                label = "Provider (codex/openai/deepseek/custom): "
-                value = self.prompt(label, initial=self.agent.provider or "")
-                if value is None:
-                    return
-            provider = value.strip().lower()
-            if provider not in providers:
-                self.agent.messages.append("Choose codex, openai, deepseek or custom.")
-                return
-            self.agent.provider = provider
-            self.agent.messages.append(f"Provider for this editor session: {provider}")
-            return
-        executable = binary_path()
-        if executable is None:
-            self.agent.messages.append("Codex.cpp is unavailable.")
-            return
-        args = self.agent.arguments(executable, root, "-i", "--ui", "tui")
-        curses.def_prog_mode()
-        self.mouse_mode(False)
-        self.keyboard_mode(False)
-        self.paste_mode(False)
-        curses.endwin()
-        try:
-            print("Codex.cpp interactive mode. Exit Codex.cpp to return to DevTerm.", flush=True)
-            if name != "/tui":
-                print("Enter the slash command again in Codex.cpp.", flush=True)
-            status = subprocess.run(args, cwd=root, env=agent_environment(interactive=True)).returncode
-            if status:
-                self.agent.messages.append(f"Codex.cpp exited with status {status}.")
-        except KeyboardInterrupt:
-            pass
-        except OSError as error:
-            self.agent.messages.append(f"Could not start Codex.cpp: {error}")
-        finally:
-            curses.reset_prog_mode()
-            self.screen.clearok(True)
-            self.mouse_mode(True)
-            self.paste_mode(True)
-            self.keyboard_mode(True)
 
     def draw_palette(self, height, span):
         """Paint the command palette: one input row, then the matching commands."""
@@ -1066,7 +931,6 @@ class Editor:
             palette_commands.Command("run", "Run", "^R", self.run_file, 6),
             palette_commands.Command("settings", "Settings", "F6", self.settings, 7),
             palette_commands.Command("find", "Find in file", "^F", self.find_again, 8),
-            palette_commands.Command("chat", "Codex.cpp sidebar", "F11", self.toggle_agent, 9),
             palette_commands.Command("reading", "Reading mode", "", self.enter_reading, 9),
             palette_commands.Command("next tab", "Next tab", "^N", self.next_tab, 12),
             palette_commands.Command("previous tab", "Previous tab", "^P", self.previous_tab, 13),
@@ -2000,7 +1864,6 @@ class Editor:
         try:
             self.read_commands()
         finally:
-            self.agent.cancel()
             self.mouse_mode(False)
             self.keyboard_mode(False)
             self.paste_mode(False)
@@ -2011,7 +1874,7 @@ class Editor:
         refresh_completion = False
         redraw = True
         while True:
-            if self.agent.poll() or redraw:
+            if redraw:
                 self.draw()
             redraw = True
             if self.index_job and self.index_job[1].done():
@@ -2021,9 +1884,9 @@ class Editor:
             pending = self.index_stale and self.path.suffix in CODE_FILES and (
                 self.preferences["highlight"] or self.preferences["completion"] or refresh_completion
             )
-            if pending or self.index_job or self.agent.process is not None:
+            if pending or self.index_job:
                 try:
-                    key = self.read_key(30 if self.index_job or self.agent.process is not None else 120)
+                    key = self.read_key(30 if self.index_job else 120)
                 except curses.error:
                     if pending and self.index_job is None:
                         self.begin_index()
@@ -2043,14 +1906,6 @@ class Editor:
             if key in (curses.KEY_F10, ("palette",)):
                 self.matches = []
                 self.open_palette()
-                continue
-            if key == curses.KEY_F11:
-                self.matches = []
-                self.toggle_agent()
-                continue
-            if (self.agent_focus and self.editor_columns(self.screen.getmaxyx()[1]) < self.screen.getmaxyx()[1]
-                    and key != curses.KEY_MOUSE and not (isinstance(key, tuple) and key[0] == "mouse")):
-                self.agent_key(key)
                 continue
             if self.matches:
                 if key in (curses.KEY_UP, curses.KEY_DOWN):
@@ -2146,14 +2001,8 @@ def main():
     arguments = sys.argv[1:]
     if arguments[:1] == ["reading"]:
         arguments = ["--reading", *arguments[1:]]
-    actions.add_argument("--check-bundled-agent", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args(arguments)
     try:
-        if options.check_bundled_agent:
-            agent = binary_path(bundled_only=True)
-            if agent is None:
-                raise OSError("Bundled Codex.cpp is missing")
-            return subprocess.run([agent, "--help"], env=agent_environment(), timeout=15).returncode
         if options.run:
             return run(options.file or Path("main.cpp"))
         if options.build:
