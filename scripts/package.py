@@ -56,7 +56,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / ".release")
     parser.add_argument("--toolchain", choices=("zig", "gcc"), default="zig")
+    parser.add_argument("--backend", type=Path, help="Path to codex-ide")
     args = parser.parse_args()
+    extra = []
+    if args.backend:
+        expected = "codex-ide.exe" if sys.platform == "win32" else "codex-ide"
+        if not args.backend.is_file() or args.backend.name != expected:
+            parser.error(f"Expected an existing {expected} binary")
+        extra = ["--add-binary", f"{args.backend.resolve()}:agents"]
     target = native_target()
     if target not in CHECKSUMS:
         parser.error(f"unsupported build host: {target}")
@@ -71,7 +78,7 @@ def main():
         name = f"devterm-{target}"
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--console",
-         "--name", name, "--add-data", f"{payload}:.",
+         "--name", name, "--add-data", f"{payload}:.", *extra,
          "--copy-metadata", "tree-sitter", "--copy-metadata", "tree-sitter-c",
          "--copy-metadata", "tree-sitter-cpp",
          "--distpath", str(ROOT / "dist"), "--specpath", str(cache),
