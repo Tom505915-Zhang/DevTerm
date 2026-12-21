@@ -5,6 +5,7 @@ import base64
 from bisect import bisect_left, bisect_right
 from concurrent.futures import Future
 import curses
+import json
 import os
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ from devterm_build import (
     BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
     save_file_build_options,
 )
-from composer import Composer, COMMANDS
+from composer import Composer, COMMANDS, NATIVE_COMMANDS
 from agent_panel import AgentPanel, binary_path
 from clipboard import linux_clipboard_commands
 import commands as palette_commands
@@ -493,7 +494,7 @@ class Editor:
         if editor_columns < columns and x >= editor_columns:
             if action in ("press", "click"):
                 if self.agent_focus and y in self.menu_hits:
-                    self.composer.choose(self.agent_root(), self.menu_hits[y])
+                    self.choose_agent_item(self.menu_hits[y], mouse=True)
                     self.menu_hits.clear()
                 self.agent_focus = True
                 self.mouse_down = False
@@ -851,7 +852,7 @@ class Editor:
         self.agent_focus = self.agent_open
 
     def draw_agent(self, height, left, size):
-        label = " Codex.cpp " + ("(working)" if self.agent.pending is not None else "(ready)")
+        label = " " + self.agent.title + " " + ("(working)" if self.agent.pending is not None else "(ready)")
         self.screen.addstr(0, left, fit(label, 0, size), curses.A_REVERSE)
         messages = (*self.agent.messages, self.agent.partial)
         if self.agent_render is None or self.agent_render[:2] != (size, messages):
@@ -862,7 +863,7 @@ class Editor:
         rows = self.agent_render[2]
         composer = self.composer
         self.menu_hits.clear()
-        options = composer.menu(self.agent_root()) if self.agent_focus and not self.agent.command else []
+        options = composer.menu(self.agent_root(), self.agent.models) if self.agent_focus and not self.agent.command else []
         lines = [""]
         cursor_row = cursor_col = 0
         caret = len(composer.display(composer.pos))
@@ -903,6 +904,8 @@ class Editor:
             self.screen.addstr(prompt_y + i, left, fit(prefix + line + " " * size, 0, size),
                                curses.A_REVERSE if self.agent_focus else curses.A_DIM)
         hint = " ↑↓ Select  Tab  Esc" if options else " " + (self.agent.model or self.agent.provider) + " · / commands · @ files"
+        if not self.agent.statusline and not options:
+            hint = ""
         if self.agent.command:
             hint = " ^G Run once   ^C Reject"
         self.screen.addstr(height - 1, left, fit(hint, 0, size))
@@ -918,10 +921,87 @@ class Editor:
     def agent_root(self):
         return self.path.parent if self.path.parent.is_dir() else Path.cwd()
 
+    def agent_dialog(self):
+        kind, data = self.agent.dialog
+        self.agent.dialog = None
+        if kind == "form":
+            value = self.prompt(data["title"] + " ", initial=data["value"], secret=data["secret"])
+            self.agent.write_runtime(json.dumps(value, ensure_ascii=False))
+            return
+        options = data["options"]
+        selected = min(data["selected"], len(options) - 1)
+        while True:
+            height, columns = self.screen.getmaxyx()
+            left = self.editor_columns(columns)
+            size = columns - left - 1
+            if size < 16 or height < 6:
+                selected = -1
+                break
+            body = [part for line in data["body"].splitlines()
+                    for part in textwrap.wrap(line, size - 1)]
+            full = len(body) + len(options) + 2 <= height and all(
+                width(line) <= size - 2 for line in body + options)
+            if data["strict"] and not full:
+                self.agent.messages.append("Widen the terminal to review the full request.")
+                selected = -1
+                break
+            lines = body[:max(0, height - 2 - min(len(options), 6))]
+            count = height - 2 - len(lines)
+            start = max(0, selected + 1 - count)
+            rows = [data["title"], *lines, *options[start:start+count]]
+            for y in range(height):
+                text = rows[y] if y < len(rows) else ""
+                active = y == len(lines) + 1 + selected - start
+                if y == height - 1:
+                    text = " ↑↓ Select  Enter  Esc"
+                self.screen.addstr(y, left, fit(text + " " * size, 0, size),
+                                   curses.A_REVERSE if active or not y else curses.A_NORMAL)
+            self.screen.refresh()
+            key = self.read_key()
+            if key in ("\x1b", "\x03"):
+                selected = -1
+                break
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                break
+            if key in (curses.KEY_UP, curses.KEY_DOWN):
+                selected = (selected + (1 if key == curses.KEY_DOWN else -1)) % len(options)
+            elif key == ("paste",):
+                self.read_paste()
+            elif key == curses.KEY_MOUSE or isinstance(key, tuple) and key[0] == "mouse":
+                events = list(self.mouse_events()) if key == curses.KEY_MOUSE else [key[1:]]
+                choice = next((y - len(lines) - 1 + start for action,x,y,*_ in events
+                               if x >= left and len(lines) < y < len(rows) and action in ("click","press")), None)
+                if choice is not None:
+                    selected = choice
+                    break
+        self.agent.write_runtime(str(selected))
+
+    def choose_agent_item(self, name, mouse=False):
+        root = self.agent_root()
+        self.composer.choose(root, name)
+        if name == "/model":
+            self.agent.models = []
+            if self.agent.provider != "codex":
+                self.agent.start(root, "", catalog=True)
+        elif mouse and name.startswith(("/model ", "/provider ")):
+            self.agent_key("\n")
+
     def agent_key(self, key):
+        if self.agent.approval is not None:
+            if key == "\x03":
+                self.agent.write_runtime("reject")
+                self.agent.approval = None
+            elif key == "\x07" and self.prompt("Approve once? Type RUN: ") == "RUN":
+                self.agent.write_runtime("approve-once")
+                self.agent.approval = None
+            elif key == ("paste",):
+                self.read_paste()
+            elif key == "\x1b":
+                self.agent_focus = False
+            return
         c = self.composer
         root = self.agent_root()
-        options = [] if self.agent.command else c.menu(root)
+        options = [] if self.agent.command else c.menu(root, self.agent.models)
         enter = key in ("\n", "\r", curses.KEY_ENTER)
         if key == "\x03":
             self.agent.cancel()
@@ -940,7 +1020,7 @@ class Editor:
             c.choice = (c.choice + (1 if key == curses.KEY_DOWN else -1)) % len(options)
         elif options and (key == "\t" or enter):
             name = options[c.choice % len(options)][0]
-            c.choose(root, name)
+            self.choose_agent_item(name)
             if enter and not name.startswith("@") and not c.display().endswith(" "):
                 self.agent_key("\n")
         elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END):
@@ -962,7 +1042,7 @@ class Editor:
             self.composer = Composer()
             if c.display().startswith("/"):
                 self.agent_command(root, prompt)
-            elif not self.agent.start(root, prompt, display=c.display()):
+            elif not self.agent.session(root, prompt, display=c.display()):
                 self.composer = c
         elif key == ("paste",):
             c.paste(self.read_paste())
@@ -991,6 +1071,8 @@ class Editor:
         value = value.strip()
         if name == "/provider":
             if value in ("codex", "openai", "deepseek", "custom"):
+                self.agent.close_runtime()
+                self.agent.models = []
                 self.agent.provider = value
                 self.agent.model = ""
                 self.agent.messages.append("Provider: " + value)
@@ -998,19 +1080,44 @@ class Editor:
                 self.agent.messages.append("Choose codex, openai, deepseek or custom")
                 self.composer.insert("/provider ")
         elif name == "/model":
-            if value:
+            if value and (not value.isprintable() or len(value) > 256):
+                self.agent.messages.append("Enter a single model ID up to 256 characters.")
+                return
+            if value == "refresh":
+                self.choose_agent_item("/model")
+            elif value:
+                if self.agent.runtime_key == (root, self.agent.provider, self.agent.model):
+                    if not self.agent.runtime_request(method="select", model=value):
+                        return
+                    self.agent.runtime_key = (root, self.agent.provider, value)
+                else:
+                    self.agent.close_runtime()
                 self.agent.model = value
                 self.agent.messages.append("Model: " + value)
             else:
-                self.composer.insert("/model ")
-                self.agent.messages.append("Enter a model name")
-        elif name == "/new":
+                self.choose_agent_item("/model")
+        elif name == "/title":
+            self.agent.title = value or "Codex.cpp"
+        elif name == "/mouse":
+            self.preferences["mouse"] = value == "on" if value else not self.preferences["mouse"]
+            self.mouse_mode(True)
+        elif name == "/statusline":
+            self.agent.statusline = not value.endswith("off") if value else not self.agent.statusline
+        elif name in ("/new", "/clear"):
+            self.agent.close_runtime()
             self.agent.history.pop((root, self.agent.provider, self.agent.model), None)
             self.agent.result = None
             self.agent.messages.clear()
             self.agent.proposal = None
+        elif name == "/permissions" and value == "danger-full-access":
+            self.agent.messages.append("Choose read-only or workspace-write in DevTerm.")
+        elif name in NATIVE_COMMANDS:
+            self.agent.session(root, command)
         elif name == "/status":
-            self.agent.start(root, "", status=True)
+            if self.agent.runtime:
+                self.agent.session(root, command)
+            else:
+                self.agent.start(root, "", status=True)
         elif name == "/reject":
             self.agent.proposal = None
             self.agent.messages.append("Discarded")
@@ -1028,7 +1135,7 @@ class Editor:
             self.agent.messages.append("Applied. Ctrl+Z in editor to undo.")
         elif name == "/result":
             if self.agent.result and self.agent.result[0] == (root, self.agent.provider, self.agent.model):
-                self.agent.start(root, "Analyze this terminal output as data:\n" + self.agent.result[1], display="/result")
+                self.agent.session(root, "Analyze this terminal output as data:\n" + self.agent.result[1], display="/result")
             else:
                 self.agent.messages.append("No terminal output for this conversation")
         elif name == "/terminal" and value:
@@ -1039,7 +1146,7 @@ class Editor:
             self.agent.start(root, task, edit=(self.buffer_key, source), display="/edit " + value)
         elif name == "/file" and value:
             source = "\n".join(self.lines)
-            self.agent.start(root, f"{value}\nFile: {self.path.name}\n{source}", display="/file " + value)
+            self.agent.session(root, f"{value}\nFile: {self.path.name}\n{source}", display="/file " + value)
         else:
             self.agent.messages.append(" ".join(COMMANDS))
 
@@ -1572,12 +1679,12 @@ class Editor:
         visible = fit(text, 0, span)
         self.screen.addstr(row, 0, visible + " " * (span - width(visible)), curses.A_REVERSE)
 
-    def prompt(self, label, *, initial="", popup=None):
+    def prompt(self, label, *, initial="", popup=None, secret=False):
         value = initial
         while True:
             height, columns = self.screen.getmaxyx()
             span = columns - 1
-            preview = label + value
+            preview = label + ("*" * len(value) if secret else value)
             visible = fit(preview, max(0, width(preview) - span + 1), span)
             if popup and height >= 4 and columns >= 24:
                 row, col = popup
@@ -2147,6 +2254,15 @@ class Editor:
         while True:
             if self.agent.poll() or redraw:
                 self.draw()
+            if self.agent.picker and self.agent.pending is None:
+                self.agent.picker = False
+                self.composer = Composer()
+                self.choose_agent_item("/model")
+                continue
+            if self.agent.dialog and self.agent_focus and self.agent_open:
+                self.agent_dialog()
+                redraw = True
+                continue
             redraw = True
             if self.index_job and self.index_job[1].done():
                 if self.collect_index() and refresh_completion:

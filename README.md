@@ -76,13 +76,17 @@ DevTerm 启动时会检测终端的扩展键盘协议，在支持的终端中自
 
 ## 智能体侧栏
 
-F11 打开侧栏，单击编辑区或侧栏切换键盘焦点，F1 也可切换。侧栏内 Enter 发送、Ctrl+C 停止、Esc 返回编辑区。输入 `/provider deepseek`、`/provider openai`、`/provider codex` 或 `/provider custom` 选择服务，`/model 名称` 指定模型，`/status` 检查配置，`/new` 清空当前对话。输入 `/file 问题` 会附上当前编辑区的完整内容，包括未保存的改动。普通问题只携带对话上下文。用 `/edit 修改要求` 提交当前文件并预览完整替换内容，输入 `/accept` 应用或 `/reject` 放弃。应用后可在编辑区按 Ctrl+Z 撤销。
+F11 打开侧栏，单击编辑区或侧栏切换键盘焦点，F1 也可切换。侧栏内 Enter 发送、Ctrl+C 停止、Esc 返回编辑区。输入 `/provider deepseek`、`/provider openai`、`/provider codex` 或 `/provider custom` 选择服务，`/model 名称` 指定模型，`/status` 检查配置，`/new` 清空当前对话。输入 `/file 问题` 会附上当前编辑区的完整内容，包括未保存的改动。普通对话由 Codex.cpp 的持续会话处理，可以调用项目工具。用 `/edit 修改要求` 提交当前文件并预览完整替换内容，输入 `/accept` 应用或 `/reject` 放弃。应用后可在编辑区按 Ctrl+Z 撤销。
 
 输入 `/` 选择命令，输入 `@` 搜索当前文件所在目录下的文件。用方向键选择，Tab 或 Enter 确认，也可以点击候选。发送时会附上所选文件的磁盘内容，每个文件上限 128 KiB。粘贴超过 10 行或 1000 个字符会折叠为 `[Pasted N Lines]`，退格可整体删除。
 
 在编辑区 240 毫秒内连按两次 Tab 打开补全输入框，Enter 提交当前文件和光标位置，Esc 取消。结果沿用 `/accept` 和 `/reject`。
 
 输入 `/terminal 任务` 让模型建议一条命令。核对命令和目录后按 Ctrl+G，输入 RUN 并回车，以当前用户权限运行。Ctrl+C 拒绝或中止。命令限时 30 秒，保留前 16 KiB 输出。输入 `/result` 把输出发给模型分析。
+
+在侧栏输入 `/model` 后按 Enter 或 Tab。DeepSeek、OpenAI、自定义服务会实时查询当前服务的模型目录。输入关键词筛选，用 ↑ ↓ 和 Enter 或鼠标选择。输入 `/model refresh` 可重新查询。服务未提供目录时可用 `/model 模型名` 手动指定。Codex 订阅直接输入模型名。切换模型保留当前原生会话。
+
+`/sessions` 列出会话，`/resume ID` 恢复，`/fork` 创建分支，`/plan on` 开启规划。用 `/settings` 和 `/team` 打开设置。原生工具请求确认时，Ctrl+G 后输入 RUN 允许一次，Ctrl+C 拒绝。原生工具会操作磁盘文件，`/undo` 撤销智能体支持的文件修改。编辑区 Ctrl+Z 和 `/edit` 仍作用于编辑缓冲区。
 
 集成包通过 `python scripts/package.py --backend /path/to/codex-ide` 构建。运行源码或基础包时可以设置环境变量 `DEVTERM_BACKEND` 指向后端。模型认证沿用 Codex.cpp 的本机配置。侧栏需要至少 70 列。
 

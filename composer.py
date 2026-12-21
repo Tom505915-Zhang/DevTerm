@@ -13,11 +13,30 @@ class Token:
 
 
 COMMANDS = {
+    "/title": "Sidebar title", "/statusline": "Toggle sidebar status", "/mouse": "Toggle mouse",
+    "/clear": "New conversation",
     "/provider": "Choose provider", "/model": "Set model", "/status": "Show connection",
     "/new": "Clear chat", "/file": "Ask about buffer", "/edit": "Suggest edits",
     "/accept": "Apply edit", "/reject": "Discard edit", "/terminal": "Request command",
     "/result": "Share terminal output", "/help": "Show commands",
 }
+
+
+NATIVE_COMMANDS = {
+    "/web": "Web interface", "/team": "Team settings", "/settings": "Codex settings", "/undo": "Undo agent file change",
+    "/copy": "Copy response", "/memory": "Project memory", "/personality": "Communication style",
+    "/plugin-permissions": "Plugin permissions", "/update": "Check runtime updates",
+    "/sessions": "List sessions", "/resume": "Resume session", "/fork": "Fork session",
+    "/rename": "Rename session", "/archive": "Archive session", "/delete": "Delete session",
+    "/continue": "Continue turn", "/compact": "Compact context", "/review": "Review changes",
+    "/diff": "Show changes", "/plan": "Toggle planning", "/goal": "Set goal",
+    "/design": "Design mode", "/permissions": "Permission profile", "/init": "Create AGENTS.md",
+    "/mention": "Attach file", "/image": "Attach image", "/mcp": "MCP servers",
+    "/plugins": "List plugins", "/plugin": "Plugin controls", "/skills": "Skills",
+    "/auth": "Authentication", "/login": "Sign in", "/logout": "Sign out",
+    "/history": "Conversation history", "/quit": "Close session",
+}
+COMMANDS.update(NATIVE_COMMANDS)
 
 
 class Composer:
@@ -67,12 +86,15 @@ class Composer:
                 attachments.append(item.label + "\n" + text)
         return "".join(parts) + "".join("\n\n" + a for a in attachments)
 
-    def menu(self, root):
+    def menu(self, root, models=()):
         if self.hidden:
             return []
         prefix = self.display(self.pos)
         if prefix.startswith("/") and not any(c.isspace() for c in prefix):
-            return [(cmd, desc) for cmd, desc in COMMANDS.items() if cmd.startswith(prefix)]
+            return sorted(((cmd, desc) for cmd, desc in COMMANDS.items() if cmd.startswith(prefix)),
+                          key=lambda item: item[0] != prefix)
+        if prefix.startswith("/model "):
+            return [("/model " + name, "") for name in models if prefix[7:].casefold() in name.casefold()]
         if prefix.startswith("/provider "):
             return [("/provider " + name, "") for name in ("codex","openai","deepseek","custom")
                     if ("/provider " + name).startswith(prefix)]
@@ -102,5 +124,5 @@ class Composer:
             self.insert(Token(name, name, root / name[1:]))
             self.insert(" ")
         else:
-            self.insert(name + (" " if name in ("/provider","/model","/edit","/file","/terminal") else ""))
-            self.hidden = name != "/provider"
+            self.insert(name + (" " if name in ("/provider","/model","/edit","/file","/terminal","/rename","/resume","/goal","/mention","/image","/permissions") else ""))
+            self.hidden = name not in ("/provider", "/model")
