@@ -853,6 +853,10 @@ class Editor:
 
     def draw_agent(self, height, left, size):
         label = " " + self.agent.title + " " + ("(working)" if self.agent.pending is not None else "(ready)")
+        if self.agent.permissions == "danger-full-access":
+            label = " FULL ACCESS · " + self.agent.title
+        elif self.agent.permissions == "read-only":
+            label = " READ ONLY · " + self.agent.title
         self.screen.addstr(0, left, fit(label, 0, size), curses.A_REVERSE)
         messages = (*self.agent.messages, self.agent.partial)
         if self.agent_render is None or self.agent_render[:2] != (size, messages):
@@ -906,7 +910,9 @@ class Editor:
         hint = " ↑↓ Select  Tab  Esc" if options else " " + (self.agent.model or self.agent.provider) + " · / commands · @ files"
         if not self.agent.statusline and not options:
             hint = ""
-        if self.agent.command:
+        if self.agent.approval is not None:
+            hint = " ^G Approve  ^C Reject"
+        elif self.agent.command:
             hint = " ^G Run once   ^C Reject"
         self.screen.addstr(height - 1, left, fit(hint, 0, size))
         if self.agent_focus:
@@ -991,7 +997,9 @@ class Editor:
             if key == "\x03":
                 self.agent.write_runtime("reject")
                 self.agent.approval = None
-            elif key == "\x07" and self.prompt("Approve once? Type RUN: ") == "RUN":
+            elif key == "\x07" and self.agent.runtime_key[0] != self.agent_root():
+                self.agent.messages.append("Return to the original workspace before approving.")
+            elif key == "\x07" and self.prompt("Approve request? Type RUN: ") == "RUN":
                 self.agent.write_runtime("approve-once")
                 self.agent.approval = None
             elif key == ("paste",):
@@ -1109,8 +1117,6 @@ class Editor:
             self.agent.result = None
             self.agent.messages.clear()
             self.agent.proposal = None
-        elif name == "/permissions" and value == "danger-full-access":
-            self.agent.messages.append("Choose read-only or workspace-write in DevTerm.")
         elif name in NATIVE_COMMANDS:
             self.agent.session(root, command)
         elif name == "/status":
@@ -1139,7 +1145,13 @@ class Editor:
             else:
                 self.agent.messages.append("No terminal output for this conversation")
         elif name == "/terminal" and value:
-            self.agent.start(root, value, terminal=True)
+            if self.agent.permissions == "read-only":
+                self.agent.messages.append("Read-only mode. Use /permissions to change access.")
+            elif self.agent.permissions == "danger-full-access":
+                self.agent.session(root, "Use the shell tool to perform this task: " + value,
+                                   display=command)
+            else:
+                self.agent.start(root, value, terminal=True)
         elif name == "/edit" and value:
             source = "\n".join(self.lines)
             task = f"Return only the entire revised file without Markdown fences. {value}\n{source}"

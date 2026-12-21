@@ -37,6 +37,7 @@ class AgentPanel:
         self.result = None
         self.models = []
         self.picker = False
+        self.permissions = "workspace-write"
         self.title = "Codex.cpp"
         self.statusline = True
         self.runtime = None
@@ -94,6 +95,7 @@ class AgentPanel:
             self.stop_process(self.runtime)
             self.runtime.stdin.close()
         self.runtime = self.runtime_key = self.first_turn = self.approval = self.dialog = None
+        self.permissions = "workspace-write"
 
     def runtime_request(self, **request):
         if self.pending or not self.runtime:
@@ -133,6 +135,8 @@ class AgentPanel:
             self.models = []
         elif kind == "models":
             self.set_models(text)
+        elif kind == "permissions":
+            self.permissions = text
         elif kind == "approval":
             self.approval = text
             self.messages.extend([self.partial, text, "Ctrl+G approve once · Ctrl+C reject"])

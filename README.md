@@ -88,6 +88,8 @@ F11 打开侧栏，单击编辑区或侧栏切换键盘焦点，F1 也可切换�
 
 `/sessions` 列出会话，`/resume ID` 恢复，`/fork` 创建分支，`/plan on` 开启规划。用 `/settings` 和 `/team` 打开设置。原生工具请求确认时，Ctrl+G 后输入 RUN 允许一次，Ctrl+C 拒绝。原生工具会操作磁盘文件，`/undo` 撤销智能体支持的文件修改。编辑区 Ctrl+Z 和 `/edit` 仍作用于编辑缓冲区。
 
+用 `/permissions` 选择只读、工作区写入（默认）或完整访问。选择 `danger-full-access` 后核对目录，按 Ctrl+G，输入 RUN 并回车。侧栏显示 FULL ACCESS 时，智能体可以用当前系统账户的权限执行命令、联网、修改工作区外的文件，无需逐次批准。用 `/permissions workspace-write` 恢复默认权限。新建、恢复、分叉会话或重启后需要重新授权。规划和审查模式维持只读。
+
 集成包通过 `python scripts/package.py --backend /path/to/codex-ide` 构建。运行源码或基础包时可以设置环境变量 `DEVTERM_BACKEND` 指向后端。模型认证沿用 Codex.cpp 的本机配置。侧栏需要至少 70 列。
 
 ## 命令面板与阅读模式

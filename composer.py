@@ -124,5 +124,5 @@ class Composer:
             self.insert(Token(name, name, root / name[1:]))
             self.insert(" ")
         else:
-            self.insert(name + (" " if name in ("/provider","/model","/edit","/file","/terminal","/rename","/resume","/goal","/mention","/image","/permissions") else ""))
+            self.insert(name + (" " if name in ("/provider","/model","/edit","/file","/terminal","/rename","/resume","/goal","/mention","/image") else ""))
             self.hidden = name not in ("/provider", "/model")
