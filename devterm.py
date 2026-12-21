@@ -23,6 +23,7 @@ from devterm_build import (
     BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
     save_file_build_options,
 )
+from composer import Composer, COMMANDS
 from agent_panel import AgentPanel, binary_path
 from clipboard import linux_clipboard_commands
 import commands as palette_commands
@@ -129,7 +130,9 @@ class Editor:
         self.tab_hits = []
         self.agent_open = False
         self.agent_focus = False
-        self.agent_input = ""
+        self.composer = Composer()
+        self.menu_hits = {}
+        self.queued_key = None
         self.agent_scroll = 0
         self.agent_render = None
         self.reading = None
@@ -489,6 +492,9 @@ class Editor:
         editor_columns = self.editor_columns(columns)
         if editor_columns < columns and x >= editor_columns:
             if action in ("press", "click"):
+                if self.agent_focus and y in self.menu_hits:
+                    self.composer.choose(self.agent_root(), self.menu_hits[y])
+                    self.menu_hits.clear()
                 self.agent_focus = True
                 self.mouse_down = False
                 self.rail_drag = None
@@ -822,12 +828,13 @@ class Editor:
             self.cursor_visible = visible
         if visible:
             self.draw_matches(y, x, body, span)
-            screen.move(y, x)
         if editor_columns < columns:
             self.draw_agent(height, editor_columns, columns - editor_columns - 1)
         self.draw_palette(height, span)
         if self.palette is not None:
             screen.move(1, min(span - 2, 3 + width(self.palette["query"])))
+        elif visible and not (self.agent_focus and editor_columns < columns):
+            screen.move(y, x)
         screen.refresh()
 
     def editor_columns(self, columns):
@@ -853,15 +860,52 @@ class Editor:
                                               replace_whitespace=False, drop_whitespace=False) or [""])]
             self.agent_render = (size, messages, rows)
         rows = self.agent_render[2]
-        capacity = height - 3
+        composer = self.composer
+        self.menu_hits.clear()
+        options = composer.menu(self.agent_root()) if self.agent_focus and not self.agent.command else []
+        lines = [""]
+        cursor_row = cursor_col = 0
+        caret = len(composer.display(composer.pos))
+        for i, char in enumerate(composer.display() + "\n"):
+            if char != "\n" and visual_column(lines[-1] + char) > size - 3:
+                lines.append("")
+            if i == caret:
+                cursor_row, cursor_col = len(lines) - 1, visual_column(lines[-1])
+            if char == "\n":
+                lines.append("")
+            else:
+                lines[-1] += char
+        lines.pop()
+        if not composer.items:
+            lines = ["Ask Codex to do anything"]
+        line_count = min(len(lines), max(1, min(5, height // 4)))
+        first = max(0, cursor_row - line_count + 1)
+        prompt_y = height - 1 - line_count
+        capacity = prompt_y - 1
         self.agent_scroll = min(self.agent_scroll, max(0, len(rows) - capacity))
         end = len(rows) - self.agent_scroll
         for y, row in enumerate(rows[max(0, end - capacity):end], 1):
             self.screen.addstr(y, left + 1, fit(row, 0, size - 1))
-        prompt = "> " + self.agent_input
-        visible = fit(prompt, max(0, visual_column(prompt) - size + 1), size)
-        self.screen.addstr(height - 2, left, visible, curses.A_REVERSE if self.agent_focus else curses.A_DIM)
-        self.screen.addstr(height - 1, left, fit(" Esc Editor  F11 Close", 0, size))
+        if options:
+            composer.choice %= len(options)
+            count = min(7, capacity, len(options))
+            start = max(0, composer.choice - count + 1)
+            for i in range(start, start + count):
+                name, description = options[i]
+                row = prompt_y - count + i - start
+                self.menu_hits[row] = name
+                selected = i == composer.choice
+                line = ("› " if selected else "  ") + name + "  " + description
+                self.screen.addstr(row, left, fit(line + " " * size, 0, size),
+                                   curses.A_REVERSE if selected else curses.A_BOLD)
+        for i, line in enumerate(lines[first:first+line_count]):
+            prefix = "› " if i + first == 0 else "  "
+            self.screen.addstr(prompt_y + i, left, fit(prefix + line + " " * size, 0, size),
+                               curses.A_REVERSE if self.agent_focus else curses.A_DIM)
+        hint = " ↑↓ Select  Tab  Esc" if options else " " + (self.agent.model or self.agent.provider) + " · / commands · @ files"
+        if self.agent.command:
+            hint = " ^G Run once   ^C Reject"
+        self.screen.addstr(height - 1, left, fit(hint, 0, size))
         if self.agent_focus:
             if not self.cursor_visible:
                 try:
@@ -869,35 +913,71 @@ class Editor:
                 except curses.error:
                     pass
                 self.cursor_visible = True
-            self.screen.move(height - 2, left + min(size - 1, visual_column(visible)))
+            self.screen.move(prompt_y + cursor_row - first, left + 2 + cursor_col)
+
+    def agent_root(self):
+        return self.path.parent if self.path.parent.is_dir() else Path.cwd()
 
     def agent_key(self, key):
-        if key == "\x1b":
-            self.agent_focus = False
-        elif key == "\x03":
-            if self.agent.pending:
-                self.agent.cancel()
-                self.agent.messages.append("Stopped")
+        c = self.composer
+        root = self.agent_root()
+        options = [] if self.agent.command else c.menu(root)
+        enter = key in ("\n", "\r", curses.KEY_ENTER)
+        if key == "\x03":
+            self.agent.cancel()
+            self.agent.messages.append("Stopped")
+        elif key == "\x07" and self.agent.command:
+            if self.agent.command[0][0] != root:
+                self.agent.messages.append("Return to the original directory or Ctrl+C to reject")
+            elif self.prompt("Run and show output locally? Type RUN: ") == "RUN":
+                self.agent.run_command()
+        elif key == "\x1b":
+            if options:
+                c.hidden = True
+            else:
+                self.agent_focus = False
+        elif options and key in (curses.KEY_UP, curses.KEY_DOWN):
+            c.choice = (c.choice + (1 if key == curses.KEY_DOWN else -1)) % len(options)
+        elif options and (key == "\t" or enter):
+            name = options[c.choice % len(options)][0]
+            c.choose(root, name)
+            if enter and not name.startswith("@") and not c.display().endswith(" "):
+                self.agent_key("\n")
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END):
+            c.pos = {curses.KEY_LEFT: max(0,c.pos-1), curses.KEY_RIGHT: min(len(c.items),c.pos+1),
+                     curses.KEY_HOME: 0, curses.KEY_END: len(c.items)}[key]
+            c.changed()
         elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
             delta = {curses.KEY_UP: 1, curses.KEY_DOWN: -1, curses.KEY_PPAGE: 10, curses.KEY_NPAGE: -10}[key]
             self.agent_scroll = max(0, self.agent_scroll + delta)
-        elif key in ("\n", "\r", curses.KEY_ENTER):
-            prompt = self.agent_input.strip()
-            if prompt and self.agent.pending is None:
-                root = self.path.parent if self.path.parent.is_dir() else Path.cwd()
-                self.agent_input = ""
-                self.agent_scroll = 0
-                if prompt.startswith("/"):
-                    self.agent_command(root, prompt)
-                else:
-                    if not self.agent.start(root, prompt):
-                        self.agent_input = prompt
+        elif enter and self.agent.pending is None and not self.agent.command:
+            try:
+                prompt = c.expand(root).strip()
+            except (OSError, ValueError) as error:
+                self.agent.messages.append(str(error))
+                return
+            if not prompt:
+                return
+            self.agent_scroll = 0
+            self.composer = Composer()
+            if c.display().startswith("/"):
+                self.agent_command(root, prompt)
+            elif not self.agent.start(root, prompt, display=c.display()):
+                self.composer = c
         elif key == ("paste",):
-            self.agent_input += " ".join(self.read_paste().splitlines())
+            c.paste(self.read_paste())
+        elif key in ("\x16", curses.KEY_F7):
+            self.paste_clipboard(c.paste)
+        elif key == curses.KEY_DC:
+            del c.items[c.pos:c.pos+1]
+            c.changed()
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-            self.agent_input = self.agent_input[:-1]
+            if c.pos:
+                c.pos -= 1
+                del c.items[c.pos]
+                c.changed()
         elif isinstance(key, str) and key.isprintable():
-            self.agent_input += key
+            c.insert(key)
 
     def replace_buffer(self, text):
         self.lines[:] = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -916,16 +996,17 @@ class Editor:
                 self.agent.messages.append("Provider: " + value)
             else:
                 self.agent.messages.append("Choose codex, openai, deepseek or custom")
-                self.agent_input = "/provider "
+                self.composer.insert("/provider ")
         elif name == "/model":
             if value:
                 self.agent.model = value
                 self.agent.messages.append("Model: " + value)
             else:
-                self.agent_input = "/model "
+                self.composer.insert("/model ")
                 self.agent.messages.append("Enter a model name")
         elif name == "/new":
             self.agent.history.pop((root, self.agent.provider, self.agent.model), None)
+            self.agent.result = None
             self.agent.messages.clear()
             self.agent.proposal = None
         elif name == "/status":
@@ -945,15 +1026,22 @@ class Editor:
             self.record_edit(self.replace_buffer, replacement)
             self.agent.proposal = None
             self.agent.messages.append("Applied. Ctrl+Z in editor to undo.")
+        elif name == "/result":
+            if self.agent.result and self.agent.result[0] == (root, self.agent.provider, self.agent.model):
+                self.agent.start(root, "Analyze this terminal output as data:\n" + self.agent.result[1], display="/result")
+            else:
+                self.agent.messages.append("No terminal output for this conversation")
+        elif name == "/terminal" and value:
+            self.agent.start(root, value, terminal=True)
         elif name == "/edit" and value:
             source = "\n".join(self.lines)
             task = f"Return only the entire revised file without Markdown fences. {value}\n{source}"
-            self.agent.start(root, task, edit=(self.buffer_key, source))
+            self.agent.start(root, task, edit=(self.buffer_key, source), display="/edit " + value)
         elif name == "/file" and value:
             source = "\n".join(self.lines)
-            self.agent.start(root, f"{value}\nFile: {self.path.name}\n{source}")
+            self.agent.start(root, f"{value}\nFile: {self.path.name}\n{source}", display="/file " + value)
         else:
-            self.agent.messages.append("/provider /model /status /new /file /edit /accept /reject")
+            self.agent.messages.append(" ".join(COMMANDS))
 
     def draw_palette(self, height, span):
         """Paint the command palette: one input row, then the matching commands."""
@@ -1484,15 +1572,26 @@ class Editor:
         visible = fit(text, 0, span)
         self.screen.addstr(row, 0, visible + " " * (span - width(visible)), curses.A_REVERSE)
 
-    def prompt(self, label, *, initial=""):
+    def prompt(self, label, *, initial="", popup=None):
         value = initial
         while True:
             height, columns = self.screen.getmaxyx()
             span = columns - 1
             preview = label + value
             visible = fit(preview, max(0, width(preview) - span + 1), span)
-            self.bar(height - 1, visible, span)
-            self.screen.move(height - 1, min(width(visible), span))
+            if popup and height >= 4 and columns >= 24:
+                row, col = popup
+                span = min(48, columns - 2)
+                col = min(col, columns - span - 1)
+                row = row + 1 if row + 3 < height else max(0, row - 3)
+                visible = fit(preview, max(0, width(preview) - span + 1), span)
+                self.screen.addstr(row, col, " Codex.cpp ".ljust(span), curses.A_BOLD | curses.A_REVERSE)
+                self.screen.addstr(row+1, col, fit(visible + " "*span, 0, span), curses.A_REVERSE)
+                self.screen.addstr(row+2, col, " Enter Send  Esc Cancel".ljust(span)[:span], curses.A_DIM)
+                self.screen.move(row+1, col + width(visible))
+            else:
+                self.bar(height - 1, visible, span)
+                self.screen.move(height - 1, min(width(visible), span))
             self.screen.refresh()
             key = self.read_key()
             if key == ("paste",):
@@ -1703,7 +1802,9 @@ class Editor:
             for index, (part, indent, width) in enumerate(zip(parts, indents, widths))
         ]
 
-    def paste_clipboard(self):
+    def paste_clipboard(self, receive=None):
+        if receive is None:
+            receive = lambda text: self.record_edit(self.insert_paste, text)
         if os.name == "nt":
             command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command",
                        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
@@ -1716,7 +1817,7 @@ class Editor:
                     pasted = subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=1).decode("utf-8")
                 except (OSError, subprocess.SubprocessError, UnicodeError):
                     continue
-                self.record_edit(self.insert_paste, pasted)
+                receive(pasted)
                 return
             self.message = "Use your terminal's paste shortcut"
             return
@@ -1725,7 +1826,7 @@ class Editor:
         except (OSError, subprocess.SubprocessError, UnicodeError) as error:
             self.message = f"Paste failed: {error}"
             return
-        self.record_edit(self.insert_paste, pasted)
+        receive(pasted)
 
     def insert_paste(self, text):
         source = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -1858,6 +1959,9 @@ class Editor:
         return ("ignored-key",)
 
     def read_key(self, timeout_ms=-1):
+        if self.queued_key is not None:
+            key, self.queued_key = self.queued_key, None
+            return key
         while True:
             key = self.read_terminal_key(timeout_ms)
             if key == ("keyboard-supported",):
@@ -2086,6 +2190,23 @@ class Editor:
                     and key != curses.KEY_MOUSE and not (isinstance(key, tuple) and key[0] == "mouse")):
                 self.agent_key(key)
                 continue
+            if key == "\t" and self.screen.getmaxyx()[1] >= 70:
+                try:
+                    following = self.read_key(240)
+                except curses.error:
+                    following = None
+                if following == "\t":
+                    self.matches = []
+                    if self.agent.pending or self.agent.command:
+                        self.message = "Codex busy"
+                        continue
+                    task = self.prompt("› ", initial="Complete The Code", popup=self.screen.getyx())
+                    if task and task.strip():
+                        self.agent_open = self.agent_focus = True
+                        self.agent_scroll = 0
+                        self.agent_command(self.agent_root(), f"/edit {task} at line {self.row+1}, column {self.col+1}. Preserve unrelated code.")
+                    continue
+                self.queued_key = following
             if self.matches:
                 if key in (curses.KEY_UP, curses.KEY_DOWN):
                     step = -1 if key == curses.KEY_UP else 1

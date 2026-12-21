@@ -6,6 +6,8 @@ from pathlib import Path
 from queue import Empty, Queue
 import shutil
 import subprocess
+import tempfile
+import signal
 import sys
 from threading import Thread
 
@@ -30,8 +32,18 @@ class AgentPanel:
         self.worker = None
         self.pending = None
         self.events = Queue()
+        self.command = None
+        self.process = None
+        self.result = None
 
-    def start(self, root, prompt, status=False, edit=None):
+    def start(self, root, prompt, status=False, edit=None, display=None, terminal=False):
+        if self.pending or self.command:
+            return False
+        if terminal:
+            display = "/terminal " + prompt
+            shell = "cmd.exe" if os.name == "nt" else "/bin/sh"
+            prompt = (f"Suggest one single-line {shell} command for {root}. "
+                      "Return only the raw command without Markdown. Task: " + prompt)
         executable = binary_path()
         if not executable:
             self.messages.append("Set DEVTERM_BACKEND to the codex-ide executable.")
@@ -53,10 +65,54 @@ class AgentPanel:
             self.cancel()
             self.messages.append(str(error))
             return False
-        self.pending = (key, message, status, edit)
+        self.pending = (key, message, status, edit, terminal)
         if not status:
-            self.messages.append("You: " + prompt[:2000])
+            self.messages.append("› " + (display or prompt)[:2000])
         return True
+
+    def run_command(self):
+        key, command = self.command
+        self.command_key = key
+        self.result = None
+        self.command = None
+        try:
+            with tempfile.TemporaryFile() as output:
+                process = subprocess.Popen(command, shell=True, cwd=key[0], stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=subprocess.STDOUT,
+                                           start_new_session=os.name != "nt")
+                self.process = process
+                self.pending = process
+                Thread(target=self.wait_command, args=(process, os.dup(output.fileno())), daemon=True).start()
+        except OSError as error:
+            self.messages.append(str(error))
+
+    def wait_command(self, process, fd):
+        with os.fdopen(fd, "rb") as output:
+            try:
+                process.wait(timeout=30)
+                status = f"Exit {process.returncode}"
+            except subprocess.TimeoutExpired:
+                self.stop_process(process)
+                status = "Timed out"
+            output.seek(0)
+            data = output.read(16385)
+            result = status + "\n" + data[:16384].decode("utf-8", "replace")
+            if len(data) > 16384:
+                result += "\n[truncated]"
+            self.events.put((process, result))
+
+    @staticmethod
+    def stop_process(process):
+        if process.poll() is None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                process.kill()
+            process.wait()
 
     def read(self, worker):
         with worker.stdout as stream:
@@ -71,6 +127,13 @@ class AgentPanel:
                 worker, line = self.events.get_nowait()
             except Empty:
                 return changed
+            if worker is self.process:
+                self.process = self.pending = None
+                self.messages.append(line)
+                self.messages.append("Use /result to share this output with the model.")
+                self.result = (self.command_key, line)
+                changed = True
+                continue
             if worker is not self.worker:
                 continue
             changed = True
@@ -92,12 +155,20 @@ class AgentPanel:
             if kind == "delta":
                 self.partial += text
                 continue
-            key, message, status, edit = self.pending
+            key, message, status, edit, terminal = self.pending
             if kind == "done" and not status:
                 history = self.history.setdefault(key, [])
                 history.extend([message, {"role": "assistant", "content": text}])
                 del history[:-20]
-            if kind == "done" and edit is not None and text.strip():
+            if kind == "done" and terminal:
+                command = text.strip()
+                if command and command.isprintable() and len(command) <= 1000 and not command.startswith("```"):
+                    self.command = (key, command)
+                    self.messages.extend([f"Directory: {key[0]}", "$ " + command,
+                                          "Ctrl+G run once · Ctrl+C reject"])
+                else:
+                    self.messages.append("Expected one printable shell command. Request again.")
+            elif kind == "done" and edit is not None and text.strip():
                 self.proposal = (*edit, text)
                 self.messages.append(text)
                 self.messages.append("/accept to replace the buffer or /reject to discard")
@@ -107,6 +178,10 @@ class AgentPanel:
             self.pending = None
 
     def cancel(self):
+        self.command = None
+        if self.process:
+            self.stop_process(self.process)
+            self.process = None
         worker, self.worker = self.worker, None
         self.pending = None
         self.partial = ""
