@@ -2440,7 +2440,20 @@ def main():
                 raise OSError("Bundled Codex.cpp is missing")
             result = subprocess.run([agent], input=b'{"method":"status","provider":"openai"}\n',
                                     stdout=subprocess.PIPE, timeout=15, check=True)
-            return int(b'"type":"done"' not in result.stdout)
+            if b'"type":"done"' not in result.stdout:
+                return 1
+            # Exercise the interactive argument parser and pipe framing in the shipped binary.
+            with tempfile.TemporaryDirectory(prefix="DevTerm session ") as root:
+                env = dict(os.environ, CODEX_CPP_HOME=str(Path(root) / "profile"),
+                           HOME=root, USERPROFILE=root)
+                session = subprocess.run(
+                    [str(Path(agent).resolve()), "--ide-session", "--ui", "plain",
+                     "--interactive", "--provider", "deepseek"],
+                    input=b'"/plan on"\n"/quit"\n', stdout=subprocess.PIPE,
+                    cwd=root, env=env, timeout=20, check=True)
+                events = [json.loads(line) for line in session.stdout.splitlines()]
+                return int(sum(e["type"] == "ready" for e in events) != 2 or
+                           not any("Plan mode enabled" in e["text"] for e in events))
         if options.run:
             return run(options.file or Path("main.cpp"))
         if options.build:
